@@ -174,6 +174,7 @@ class TestClientPoolTrackCost:
             assert call_kwargs.get("return_usage") is True or call_kwargs.get("track_cost") is True
 
 
+@pytest.mark.usefixtures("first_on_tie")
 class TestBatchFallbackContract:
     @staticmethod
     def _pool(*, fallback=True, failure_threshold=float("inf")):
@@ -809,7 +810,7 @@ class TestCapacityAwareSelection:
         assert pool._clients[1].chat_completions.await_count == 10
         assert all(p.in_flight == 0 for p in pool._router._providers)
 
-    async def test_fallback_excludes_tried_endpoint(self):
+    async def test_fallback_excludes_tried_endpoint(self, first_on_tie):
         """fallback 时不会重复尝试同一 endpoint，失败后 in-flight 归零"""
         pool = self._make_pool(slow_limit=10, fast_limit=10)
 

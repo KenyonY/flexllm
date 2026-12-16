@@ -891,7 +891,7 @@ class TestPoolMethods:
                 assert len(chunks) > 0
 
     @pytest.mark.asyncio
-    async def test_pool_multi_failover(self):
+    async def test_pool_multi_failover(self, first_on_tie):
         """Pool 多 endpoint failover"""
         configs = [
             MockServerConfig(port=19445, delay_min=0.01, delay_max=0.01, error_rate=1.0),

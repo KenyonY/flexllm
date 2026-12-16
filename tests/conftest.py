@@ -7,6 +7,12 @@ import pytest
 from tests.mock_server import MockLLMServer, MockLLMServerGroup, MockServerConfig
 
 
+@pytest.fixture
+def first_on_tie(monkeypatch):
+    """让依赖首选端点的场景稳定走到预设的故障或延迟样本。"""
+    monkeypatch.setattr("flexllm.clients.router.choice", lambda tied: tied[0])
+
+
 # Skip tests if API keys not configured
 def get_api_key(env_var: str) -> str:
     """Get API key from environment variable"""

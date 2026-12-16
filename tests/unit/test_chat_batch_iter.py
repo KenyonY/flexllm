@@ -180,6 +180,7 @@ class TestPool:
         calls = []
         failures = {(0, "q0"), (1, "q1")}
         async with self._recording_pool(calls, failures, concurrency_limit=1) as pool:
+            pool._next_batch_start = 0
             items = await asyncio.wait_for(
                 _collect(pool.chat_batch_iter(_msgs(4), show_progress=False)), timeout=2
             )
@@ -188,7 +189,9 @@ class TestPool:
         assert sorted(ep for ep, q in calls if q == "q0") == [0, 1]
         assert sorted(ep for ep, q in calls if q == "q1") == [0, 1]
 
-    async def test_small_batches_interleave_and_rotate(self):
+    @pytest.mark.parametrize("start", [0, 1])
+    async def test_small_batches_interleave_and_rotate(self, monkeypatch, start):
+        monkeypatch.setattr("flexllm.clients.pool.randbelow", lambda n: start)
         calls = []
         async with self._recording_pool(calls, concurrency_limit=10) as pool:
             for _ in range(10):
@@ -196,11 +199,12 @@ class TestPool:
                 assert sorted(ep for ep, _ in calls[-4:]) == [0, 0, 1, 1]
             for _ in range(4):
                 await pool.chat_batch(_msgs(1), show_progress=False)
-            assert [ep for ep, _ in calls[-4:]] == [0, 1, 0, 1]
+            assert [ep for ep, _ in calls[-4:]] == [start, 1 - start] * 2
 
     async def test_distributed_attempt_limit_preserves_error(self):
         calls = []
         async with self._recording_pool(calls, {(0, "q0")}, max_fallback_attempts=1) as pool:
+            pool._next_batch_start = 0
             batch = await pool.chat_batch(_msgs(1), show_progress=False)
         assert calls == [(0, "q0")]
         assert batch.errors[0].status_code == 503
@@ -208,6 +212,7 @@ class TestPool:
     async def test_distributed_summary_without_progress(self):
         calls = []
         async with self._recording_pool(calls, {(0, "q0")}, fallback=False) as pool:
+            pool._next_batch_start = 0
             with pytest.warns(LegacyResponseWarning):
                 results, summary = await pool.chat_completions_batch(
                     _msgs(2), show_progress=False, return_summary=True
@@ -284,7 +289,7 @@ class TestPool:
         # 关闭时要等 worker 退出；worker 若没被取消，会一直跑到 20 条做完（~3s）
         assert elapsed < 1.5
 
-    async def test_fallback_retries_failed_items_on_next_endpoint(self):
+    async def test_fallback_retries_failed_items_on_next_endpoint(self, first_on_tie):
         configs = self._configs(19617, error_rate=1.0)
         with MockLLMServerGroup(configs) as group:
             async with self._pool(group, retry_delay=0.01) as pool:

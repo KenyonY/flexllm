@@ -162,7 +162,7 @@ class TestCacheHitsAreNotLatencySamples:
         ]
         assert after == before, "缓存命中不应改变任何 endpoint 的延迟估计"
 
-    async def test_cache_hit_does_not_make_endpoint_look_fastest(self, tmp_path):
+    async def test_cache_hit_does_not_make_endpoint_look_fastest(self, tmp_path, first_on_tie):
         """回归：命中过缓存的慢 endpoint 不应因此吸走后续流量"""
         recorder = SpeedByHost({"slow.test": 0.12, "fast.test": 0.01})
         pool = self._cached_pool(tmp_path)

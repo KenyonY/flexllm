@@ -321,7 +321,7 @@ pool = LLMClientPool(
 
   没有设 `concurrency_limit` 的 endpoint 无从判断饱和，改用 `cost = 延迟估计 × (in_flight + 1)`，让 in-flight 直接进入比较。
 
-- **批量调用**（`distribute=True`）按各 endpoint 的并发上限交错分配首轮请求。同一个池连续处理多个批次时，轮换首个 endpoint。首轮之后，空闲的 worker 从共享队列领取新请求，处理快的 endpoint 能领取更多任务。
+- **批量调用**（`distribute=True`）按各 endpoint 的并发上限交错分配首轮请求。新建池时随机选择起点，之后每批轮换首个 endpoint。这样能减少多个独立客户端的首批流量倾斜，不保证少数几个批次恰好均分。首轮之后，空闲的 worker 从共享队列领取新请求，处理快的 endpoint 能领取更多任务。
 
   启用 `fallback=True` 后，失败项按配置顺序转交给下一个 endpoint，到末尾后从头继续。每条最多尝试 `max_fallback_attempts` 个 endpoint（含首次，默认全部），每个 endpoint 最多轮到一次。同一 endpoint 内的 HTTP 重试由 `retry_times` 控制。尝试耗尽后返回最后一次错误。
 
@@ -332,7 +332,7 @@ pool = LLMClientPool(
 - **样本**来自成功的单条调用，取 `服务耗时 = result.latency − result.queue_time`。用结果自带的 `latency`（只覆盖真实请求）而不是在调用侧拿秒表计时，是因为秒表会把消息预处理（图片下载转 base64）也算进去，那不是 endpoint 的耗时；`queue_time` 是 semaphore 与 QPS 漏桶造成的本地排队，同样不算在 endpoint 头上。两类结果不计入，否则 endpoint 会显得比实际快而吸走流量：
   - **失败**：往往返回得更快，计入会让坏 endpoint 显得更优；处理失败是健康检查（`failure_threshold`）的职责
   - **缓存命中**：没有真实请求（`latency` 为 `None`），而且缓存跨 endpoint 共享，命中与否和是哪个 endpoint 无关
-- **没有样本的 endpoint 按最乐观处理**，保证每个 endpoint 至少被探测一次；估计值相同时按负载率决胜，所以冷启动阶段的行为与纯容量感知完全一致。
+- **没有样本的 endpoint 按最乐观处理**，优先探测还没有样本的 endpoint。单条请求、流式请求和 `distribute=False` 的批量请求选路时，预计耗时相同就依次比较负载率和在途请求数，仍然并列时随机选择。
 - **闲置衰减**（`latency_decay_calls`，默认 10）：一个 endpoint 每被跳过 N 次选路，其延迟估计就衰减到约 37%，慢节点借此周期性地重新获得探测机会，恢复后无需人工干预即可回到轮换。慢 K 倍的节点大约每 `N·ln(K)` 次调用被探测一次——默认值下，慢 30 倍的节点约占 3% 的流量。调大则探测更稀疏（省掉慢请求的代价），调小则恢复更快。
 
   ```python

@@ -9,6 +9,7 @@
 import math
 import time
 from dataclasses import dataclass
+from secrets import choice
 from threading import Lock
 
 # 延迟估计的 EWMA 权重：有效窗口约 1/alpha 个样本。
@@ -50,6 +51,11 @@ class ProviderStatus:
     # 最后一次交互（被选中 / 拿到样本 / 请求结束）时的全局选路序号，闲置衰减以它为基准。
     last_active_seq: int = 0
 
+    @property
+    def load_key(self) -> tuple[float, int]:
+        limit = self.config.concurrency_limit
+        return (self.in_flight / limit if limit else 0.0, self.in_flight)
+
 
 class ProviderRouter:
     """
@@ -68,7 +74,7 @@ class ProviderRouter:
     cost = rtt * (in_flight + 1)，让 in-flight 直接进入比较。
 
     还没有延迟样本的 provider cost 记 0（最乐观），保证每个 endpoint 至少被探测一次；
-    cost 相同时按负载率、绝对 in-flight 决胜，即冷启动阶段行为与纯容量感知一致。
+    cost 相同时依次比较负载率、绝对 in-flight，仍并列时随机选择。
 
     支持健康检查和自动恢复。
 
@@ -212,15 +218,14 @@ class ProviderRouter:
 
     def acquire(self, exclude: list[ProviderConfig] | None = None) -> ProviderConfig | None:
         """
-        容量感知选路：在健康且未饱和的 provider 中选负载率最低者
+        在健康且未饱和的 provider 中优先选预计耗时最低者
 
         in-flight 计数 +1，请求结束后必须配对调用 release()（try/finally 保证）。
 
         选路规则：
         - 过滤：健康 且 不在 exclude 中（按 ProviderConfig 对象匹配，非 base_url）
-        - 未饱和（in_flight < concurrency_limit）的候选按 _cost() 取最低；cost 相同
-          （只可能是都还没有延迟样本）时按 in_flight/concurrency_limit 比值决胜，
-          异构限额下比绝对计数公平
+        - 未饱和（in_flight < concurrency_limit）的候选按 _cost() 取最低。
+          cost 相同时依次比较负载率和 in_flight，仍并列时随机选择
         - 全部饱和时退回轮询，此时排队是正确行为
 
         Args:
@@ -250,19 +255,13 @@ class ProviderRouter:
                 cheapest = min(costs)
                 # 纯相对容差：闲置衰减是等比的，长时间闲置后各 endpoint 的估计值
                 # 会一起衰减到极小，但彼此的比例不变，仍然可比。掺绝对容差会在那时
-                # 把所有候选判成并列，退回负载率后又稳定选回列表首个。
-                # cheapest 为 0 只可能是"都还没有样本"，那时才该让所有候选并列。
+                # 把所有候选判成并列，丢失快慢信息。
                 tolerance = cheapest * (1 + 1e-9) if cheapest > 0 else 0.0
                 finalists = [p for p, cost in zip(available, costs) if cost <= tolerance]
-                chosen = min(
-                    finalists,
-                    key=lambda p: (
-                        p.in_flight / p.config.concurrency_limit
-                        if p.config.concurrency_limit
-                        else 0.0,
-                        p.in_flight,
-                    ),
-                )
+                if len(finalists) > 1:
+                    lowest = min(p.load_key for p in finalists)
+                    finalists = [p for p in finalists if p.load_key == lowest]
+                chosen = choice(finalists) if len(finalists) > 1 else finalists[0]
             else:
                 chosen = candidates[self._index % len(candidates)]
                 self._index += 1

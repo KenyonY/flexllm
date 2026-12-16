@@ -173,7 +173,7 @@ class TestStreaming:
             assert len(chunks) > 0
 
     @pytest.mark.asyncio
-    async def test_pool_streaming_failover(self):
+    async def test_pool_streaming_failover(self, first_on_tie):
         """Pool 流式 failover：第一个 endpoint 100% 失败，自动切到第二个"""
         configs = [
             MockServerConfig(port=19101, delay_min=0.01, delay_max=0.01, error_rate=1.0),
@@ -555,7 +555,7 @@ class TestPoolEndToEnd:
             assert summary["failed"] == 0
 
     @pytest.mark.asyncio
-    async def test_pool_failover_single_request(self):
+    async def test_pool_failover_single_request(self, first_on_tie):
         """Pool 单条请求 failover"""
         configs = [
             MockServerConfig(port=19131, delay_min=0.01, delay_max=0.01, error_rate=1.0),

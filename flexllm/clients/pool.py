@@ -33,6 +33,7 @@ import time
 from collections import deque
 from contextlib import aclosing
 from dataclasses import dataclass
+from secrets import randbelow
 from typing import TYPE_CHECKING, Any, Literal, Union
 
 logger = logging.getLogger(__name__)
@@ -540,7 +541,6 @@ class LLMClientPool(CompletionMixin):
         """初始化多 endpoint 模式"""
         self._mode = "multi"
         self._fallback = fallback
-        self._next_batch_start = 0
         self._single_client = None
 
         # 从 endpoints 创建底层 clients
@@ -549,6 +549,8 @@ class LLMClientPool(CompletionMixin):
         providers = set()
 
         num_endpoints = len(endpoints)
+        # 只随机一次，避免新建池的首批请求总从同一个 endpoint 开始。
+        self._next_batch_start = randbelow(num_endpoints)
 
         # 确定有效的 client retry_times
         # fallback 模式下，用户指定的 retry_times 是"总重试次数"，会在多个 endpoint 间分配

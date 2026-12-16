@@ -343,15 +343,18 @@ class TestLatencyAwareRouting:
         assert picked["http://api1.com/v1"] <= 5
         assert picked["http://api2.com/v1"] + picked["http://api3.com/v1"] >= 25
 
-    def test_serial_without_latency_signal_is_unchanged(self):
-        """没有 observe 时行为与纯容量感知一致（现状：稳定选第一个）"""
-        router = self._make_router([8, 8, 8])
-        urls = []
-        for _ in range(5):
-            p = router.acquire()
-            urls.append(p.base_url)
-            router.release(p)
-        assert set(urls) == {"http://api1.com/v1"}
+    def test_random_choice_only_among_tied_providers(self, monkeypatch):
+        router = self._make_router([8, 8, 8, 8])
+        first, second, busy, slow = router._providers
+        busy.in_flight = 1
+        router.observe(slow.config, 1.0)
+
+        def choose_last(tied):
+            assert tied == [first, second]
+            return tied[-1]
+
+        monkeypatch.setattr("flexllm.clients.router.choice", choose_last)
+        assert router.acquire() is second.config
 
     def test_unsaturated_endpoint_ignores_inflight(self):
         """未饱和 = 新请求无需排队，期望完成时间就是服务耗时，延迟低者胜出"""
@@ -388,21 +391,15 @@ class TestLatencyAwareRouting:
         router.release(fast)
         assert router.acquire().base_url == "http://api2.com/v1"
 
-    def test_long_idle_keeps_relative_ordering(self):
-        """长时间闲置后估计值一起衰减到极小，但比例不变，仍然分得出快慢
-
-        掺绝对容差会在这里把所有候选判成并列，退回负载率后又稳定选回列表首个——
-        也就是完整复现"逐条调用永远打第一个"的原始缺陷。
-        """
+    def test_long_idle_keeps_relative_ordering(self, first_on_tie):
+        """长时间闲置后仍能分出快慢。固定并列时选慢节点，避免误判并列时碰巧通过。"""
         router = self._make_router([8, 8], latency_decay_calls=10.0)
         slow, fast = (s.config for s in router._providers)
         router.observe(slow, 60.0)
         router.observe(fast, 2.0)
 
         # 跳过 400 次后 cost 衰减到 1e-16/1e-18 量级，比值仍精确是 30。
-        # 必须取到这个量级才守得住回归：掺绝对容差（曾经的 +1e-12）会在这里把两者
-        # 判成并列，退回负载率后又稳定选回列表首个的慢节点。跳过次数少时两个 cost
-        # 都远大于 1e-12，加不加绝对项都一样，测不出区别。
+        # 此时若掺入绝对容差 1e-12，会把两个节点误判为并列。
         router._seq = 400
         costs = [router._cost(p) for p in router._providers]
         assert costs[0] / costs[1] == pytest.approx(30.0)
@@ -429,7 +426,7 @@ class TestLatencyAwareRouting:
         assert picked["http://api2.com/v1"] > picked["http://api1.com/v1"]
         assert picked["http://api1.com/v1"] >= 1, "慢 endpoint 应当被周期性重新探测"
 
-    def test_probe_frequency_is_independent_of_call_spacing(self):
+    def test_probe_frequency_is_independent_of_call_spacing(self, first_on_tie):
         """密集批处理与稀疏交互式调用的探测频率一致
 
         这正是衰减用"选路次数"而非墙上时间的理由：按秒衰减时，稀疏调用下每次选路
