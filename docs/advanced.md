@@ -321,7 +321,9 @@ pool = LLMClientPool(
 
   没有设 `concurrency_limit` 的 endpoint 无从判断饱和，改用 `cost = 延迟估计 × (in_flight + 1)`，让 in-flight 直接进入比较。
 
-- **批量调用**（`distribute=True`）：worker 模型——每个 endpoint 的 worker 数等于其并发上限，所有 worker 从共享队列抢任务，快 endpoint 周转快自然多拿任务。这条路径不经过上面的选路器，work-stealing 本身已经按实际速度分配吞吐。
+- **批量调用**（`distribute=True`）按各 endpoint 的并发上限交错分配首轮请求。同一个池连续处理多个批次时，轮换首个 endpoint。首轮之后，空闲的 worker 从共享队列领取新请求，处理快的 endpoint 能领取更多任务。
+
+  启用 `fallback=True` 后，失败项按配置顺序转交给下一个 endpoint，到末尾后从头继续。每条最多尝试 `max_fallback_attempts` 个 endpoint（含首次，默认全部），每个 endpoint 最多轮到一次。同一 endpoint 内的 HTTP 重试由 `retry_times` 控制。尝试耗尽后返回最后一次错误。
 
 - **流式调用**（`chat_stream`）：容量感知选路，但不采集延迟样本——流的总耗时受调用方消费 chunk 的速度影响，不能代表 endpoint 的服务能力。故障转移只发生在首个 chunk 之前，流已开始输出后失败直接抛异常（已送出的内容收不回来）。
 

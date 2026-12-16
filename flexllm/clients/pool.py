@@ -30,6 +30,7 @@ Example:
 import asyncio
 import logging
 import time
+from collections import deque
 from contextlib import aclosing
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal, Union
@@ -157,7 +158,7 @@ class LLMClientPool(CompletionMixin):
             # 多 endpoint 模式参数
             endpoints: Endpoint 配置列表，每个元素可以是 dict 或 EndpointConfig
             fallback: 是否启用故障转移（某个 endpoint 失败时尝试其他）
-            max_fallback_attempts: 最大故障转移次数，默认为 endpoint 数量
+            max_fallback_attempts: 单条请求最多尝试的 endpoint 数，含首次，默认尝试全部
             failure_threshold: 连续失败多少次后标记为不健康
             recovery_time: 不健康后多久尝试恢复（秒）
             latency_decay_calls: 延迟估计的闲置衰减常数，单位是"选路次数"。endpoint
@@ -539,6 +540,7 @@ class LLMClientPool(CompletionMixin):
         """初始化多 endpoint 模式"""
         self._mode = "multi"
         self._fallback = fallback
+        self._next_batch_start = 0
         self._single_client = None
 
         # 从 endpoints 创建底层 clients
@@ -1143,8 +1145,8 @@ class LLMClientPool(CompletionMixin):
         """
         动态分配：多个 worker 从共享队列取任务，完成一条交出一条
 
-        每个 client 启动 concurrency_limit 个 worker，所有 worker 从同一个队列
-        竞争取任务。快的 client 会自动处理更多任务，实现动态负载均衡。
+        首次请求由交错启动的 worker 竞争领取，快的 client 会自动处理更多任务。
+        失败的请求按 endpoint 下标依次转交，每个 endpoint 最多尝试一次。
 
         支持：
         - Fallback 重试：任务失败时自动尝试其他 endpoint
@@ -1162,10 +1164,6 @@ class LLMClientPool(CompletionMixin):
 
         # per-record 生成参数（剥除消息构造类键），用于覆盖 kwargs 与缓存键
         gen_params_list = build_gen_params_list(params_list)
-
-        # fallback 判断以 endpoint（ProviderConfig 对象）为粒度：
-        # 相同 base_url 不同 api_key 是不同 endpoint，不能用 base_url 集合
-        num_endpoints = len(self._clients)
 
         # 获取响应缓存（如果有的话，使用第一个 client 的缓存）
         response_cache = None
@@ -1261,13 +1259,8 @@ class LLMClientPool(CompletionMixin):
                 if cached_count > 0:
                     logger.info(f"缓存命中: {cached_count}/{n}")
 
-            # 共享任务队列（跳过已完成的）
-            queue = asyncio.Queue()
-            for idx, msg in enumerate(messages_list):
-                if idx not in completed_indices:
-                    queue.put_nowait((idx, msg, set()))
-
-            pending_count = queue.qsize()
+            fresh = deque(idx for idx in range(n) if idx not in completed_indices)
+            pending_count = len(fresh)
             if pending_count == 0:
                 logger.info("所有任务已完成，无需执行")
                 if report is not None:
@@ -1304,205 +1297,142 @@ class LLMClientPool(CompletionMixin):
                 else None
             )
 
-            # 用于统计和线程安全更新；worker 完成一条就放进 result_queue，由主循环交出
-            lock = asyncio.Lock()
-            result_queue: asyncio.Queue = asyncio.Queue()
-            active_tasks = 0
-            all_done = asyncio.Event()
+            num_endpoints = len(self._clients)
+            max_attempts = min(self._max_fallback_attempts, num_endpoints) if self._fallback else 1
+            inboxes = [asyncio.Queue() for _ in self._clients]
+            result_queue = asyncio.Queue()
 
             async def worker(client_idx: int):
-                """单个 worker：循环从队列取任务并执行，支持 fallback 重试"""
-                nonlocal active_tasks
-
                 client = self._clients[client_idx]
                 provider = self._router._providers[client_idx].config
-                # 以 endpoint 下标记"试过谁"，与 num_endpoints 同口径：用 base_url 时，
-                # 同 base_url 不同 api_key 的两个 endpoint 永远凑不满 num_endpoints，
-                # 全部失败的任务会被无限放回队列
-                my_endpoint = client_idx
                 worker_model = model or provider.model
+                inbox = inboxes[client_idx]
+                if tracker:
+                    retry_callback.set(tracker.increment_retry)
 
-                while not all_done.is_set():
-                    # claim(取任务)与 active_tasks 自增必须在同一把锁内原子完成：
-                    # 否则"取走末个任务但尚未计数"的窗口会被其他 worker 的空队列检查
-                    # 误判为全部完成 → all_done 提前置位 → fallback 重新入队的任务
-                    # 再无消费者而永久丢失（results[idx] 恒 None 且无错误记录）。
-                    async with lock:
-                        try:
-                            idx, msg, tried_endpoints = queue.get_nowait()
-                        except asyncio.QueueEmpty:
-                            if active_tasks == 0:
-                                all_done.set()
-                                break
-                            idx = None
-                        else:
-                            active_tasks += 1
-                    if idx is None:
-                        await asyncio.sleep(0.05)
-                        continue
-
-                    # 如果已尝试过当前 endpoint，放回队列让其他 worker 处理
-                    if my_endpoint in tried_endpoints:
-                        if len(tried_endpoints) >= num_endpoints:
-                            # 所有 endpoint 都失败了
-                            terminal_error = LLMRequestError(
-                                "所有 endpoint 均请求失败", retryable=True
-                            )
-                            result_queue.put_nowait((idx, None, terminal_error))
-                            async with lock:
-                                active_tasks -= 1
-                                req_result = RequestResult(
-                                    request_id=idx,
-                                    data={
-                                        "error": terminal_error.__class__.__name__,
-                                        "detail": str(terminal_error),
-                                    },
-                                    status="error",
-                                    latency=0,
-                                )
-                                if tracker:
-                                    tracker.update(req_result)
-                                writer.write_result(
-                                    idx,
-                                    None,
-                                    "error",
-                                    f"All {num_endpoints} endpoints failed",
-                                )
-                            continue
-                        await queue.put((idx, msg, tried_endpoints))
-                        async with lock:
-                            active_tasks -= 1
-                        await asyncio.sleep(0.01)
-                        continue
+                while True:
+                    # 首次任务只减不增。没有可领的任务时，阻塞等待发给本端的重试。
+                    if fresh and inbox.empty():
+                        idx, attempt = fresh.popleft(), 1
+                    else:
+                        idx, attempt = await inbox.get()
 
                     task_start = time.perf_counter()
+                    row_extra = gen_params_list[idx] if gen_params_list else None
                     try:
-                        if tracker:
-                            retry_callback.set(tracker.increment_retry)
-                        row_extra = gen_params_list[idx] if gen_params_list else None
                         # 内部强制 return_usage=True 以拿到 queue_time（return_raw 时
                         # RequestResult 本身就带），返回前按用户要求解包
                         with suppress_legacy_response_warning():
                             result = await client.chat_completions(
-                                messages=msg,
+                                messages=messages_list[idx],
                                 model=worker_model,
                                 return_raw=return_raw,
                                 return_usage=return_usage or not return_raw,
                                 raise_on_error=True,
                                 **({**kwargs, **row_extra} if row_extra else kwargs),
                             )
-
-                        latency = time.perf_counter() - task_start
-                        queue_time = getattr(result, "queue_time", None)
-                        if not return_usage and not return_raw and hasattr(result, "content"):
-                            result = result.content  # 用户没要 usage，解包回 str
-                        self._router.mark_success(provider)
-
-                        # 缓存写入由 base client 的 chat_completions 内部处理，
-                        # 无需在 pool 层重复写入
-
-                        async with lock:
-                            active_tasks -= 1
-                            if tracker:
-                                req_result = RequestResult(
-                                    request_id=idx,
-                                    data=result,
-                                    status="success",
-                                    latency=latency,
-                                    queue_time=queue_time or 0.0,
-                                )
-                                tracker.update(req_result)
-
-                                if track_cost and hasattr(result, "usage") and result.usage:
-                                    usage = result.usage
-                                    input_tokens = usage.get("prompt_tokens", 0)
-                                    output_tokens = usage.get("completion_tokens", 0)
-                                    cost = 0.0
-                                    if pricing:
-                                        cost = (
-                                            input_tokens * pricing["input"]
-                                            + output_tokens * pricing["output"]
-                                        )
-                                    tracker.update_cost(input_tokens, output_tokens, cost)
-
-                            # 写入文件
-                            if hasattr(result, "content"):
-                                output_content = result.content
-                                output_usage = getattr(result, "usage", None)
-                            else:
-                                output_content = result
-                                output_usage = None
-                            writer.write_result(
-                                idx,
-                                output_content,
-                                usage=output_usage,
-                                result=_checkpoint_payload(
-                                    _result_payload(result), save_raw=save_raw
-                                )
-                                if return_usage and isinstance(result, ChatCompletionResult)
-                                else None,
-                            )
-                        result_queue.put_nowait((idx, result, None))
-
                     except Exception as e:
-                        latency = time.perf_counter() - task_start
                         self._router.mark_failed(provider)
+                        if attempt < max_attempts:
+                            # 按下标走一圈，不会重复尝试，也能区分同 URL 的不同密钥。
+                            next_idx = (client_idx + 1) % num_endpoints
+                            inboxes[next_idx].put_nowait((idx, attempt + 1))
+                            if tracker:
+                                tracker.increment_retry()
+                            continue
 
-                        tried_endpoints = tried_endpoints | {my_endpoint}
-
-                        if self._fallback and len(tried_endpoints) < num_endpoints:
-                            await queue.put((idx, msg, tried_endpoints))
-                            async with lock:
-                                active_tasks -= 1
-                                if tracker:
-                                    tracker.increment_retry()
-                        else:
-                            result_queue.put_nowait(
-                                (
-                                    idx,
-                                    None,
-                                    e
-                                    if isinstance(e, LLMRequestError)
-                                    else LLMRequestError(str(e)),
-                                )
-                            )
-                            async with lock:
-                                active_tasks -= 1
-                                req_result = RequestResult(
+                        error = e if isinstance(e, LLMRequestError) else LLMRequestError(str(e))
+                        if tracker:
+                            tracker.update(
+                                RequestResult(
                                     request_id=idx,
                                     data={"error": str(e)},
                                     status="error",
-                                    latency=latency,
+                                    latency=time.perf_counter() - task_start,
                                 )
-                                if tracker:
-                                    tracker.update(req_result)
-                                writer.write_result(idx, None, "error", str(e))
+                            )
+                        writer.write_result(idx, None, "error", str(e))
+                        result_queue.put_nowait((idx, None, error))
+                        continue
 
-            done = object()
+                    # 统计和写入均为同步操作。落盘失败应直接抛出，不能触发重复请求。
+                    latency = time.perf_counter() - task_start
+                    queue_time = getattr(result, "queue_time", None)
+                    if not return_usage and not return_raw and hasattr(result, "content"):
+                        result = result.content  # 用户没要 usage，解包回 str
+                    self._router.mark_success(provider)
 
-            async def run_workers():
-                try:
-                    await asyncio.gather(
-                        *(
-                            worker(client_idx)
-                            for client_idx, client in enumerate(self._clients)
-                            for _ in range(getattr(client, "_concurrency_limit", 10))
+                    if tracker:
+                        req_result = RequestResult(
+                            request_id=idx,
+                            data=result,
+                            status="success",
+                            latency=latency,
+                            queue_time=queue_time or 0.0,
                         )
-                    )
-                finally:
-                    # 哨兵排在所有结果之后：主循环读到它时，worker 产出的每一条都已交出
-                    result_queue.put_nowait(done)
+                        tracker.update(req_result)
 
-            runner = asyncio.create_task(run_workers())
+                        if track_cost and hasattr(result, "usage") and result.usage:
+                            usage = result.usage
+                            input_tokens = usage.get("prompt_tokens", 0)
+                            output_tokens = usage.get("completion_tokens", 0)
+                            cost = 0.0
+                            if pricing:
+                                cost = (
+                                    input_tokens * pricing["input"]
+                                    + output_tokens * pricing["output"]
+                                )
+                            tracker.update_cost(input_tokens, output_tokens, cost)
+
+                    # 写入文件
+                    if hasattr(result, "content"):
+                        output_content = result.content
+                        output_usage = getattr(result, "usage", None)
+                    else:
+                        output_content = result
+                        output_usage = None
+                    writer.write_result(
+                        idx,
+                        output_content,
+                        usage=output_usage,
+                        result=_checkpoint_payload(_result_payload(result), save_raw=save_raw)
+                        if return_usage and isinstance(result, ChatCompletionResult)
+                        else None,
+                    )
+                    result_queue.put_nowait((idx, result, None))
+
+            # 同一轮每个 endpoint 启动一个 worker，跨批次轮换首个 endpoint。
+            start = self._next_batch_start
+            self._next_batch_start = (start + 1) % num_endpoints
+            order = [(start + i) % num_endpoints for i in range(num_endpoints)]
+            limits = [min(client._concurrency_limit, pending_count) for client in self._clients]
+            slots = [i for slot in range(max(limits)) for i in order if slot < limits[i]]
+            # 首轮预分配，避免立即返回的请求在其他 worker 启动前就取完整批。
+            for i in slots[:pending_count]:
+                inboxes[i].put_nowait((fresh.popleft(), 1))
+
+            workers = []
+            failed = 0
             try:
-                while (item := await result_queue.get()) is not done:
-                    yield item
-                await runner  # worker 自身崩溃时把异常抛给调用方
+                for i in slots:
+                    task = asyncio.create_task(worker(i))
+                    # worker 在批次结束前只会因异常退出，唤醒消费者并传递异常。
+                    task.add_done_callback(result_queue.put_nowait)
+                    workers.append(task)
+
+                # 只数最终结果。队列暂时为空时仍可能有在途请求产生重试。
+                for _ in range(pending_count):
+                    item = await result_queue.get()
+                    if isinstance(item, asyncio.Task):
+                        await item
+                    idx, result, error = item
+                    if error is not None:
+                        failed += 1
+                    yield idx, result, error
             finally:
-                # 调用方提前 break 时停掉 worker（在途请求随之取消）
-                all_done.set()
-                runner.cancel()
-                await asyncio.gather(runner, return_exceptions=True)
+                for task in workers:
+                    task.cancel()
+                await asyncio.gather(*workers, return_exceptions=True)
                 if tracker:
                     tracker.summary(print_to_console=True)
 
@@ -1510,8 +1440,8 @@ class LLMClientPool(CompletionMixin):
                 total_cached = cached_count + file_restored_count
                 report.summary = {
                     "total": n,
-                    "success": (tracker.success_count if tracker else 0) + total_cached,
-                    "failed": tracker.error_count if tracker else 0,
+                    "success": n - failed,
+                    "failed": failed,
                     "cached": total_cached,
                     "elapsed": time.perf_counter() - start_time,
                 }

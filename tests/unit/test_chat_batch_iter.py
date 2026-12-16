@@ -14,7 +14,7 @@ from contextlib import aclosing
 import pytest
 
 from flexllm import LegacyResponseWarning, LLMClient, LLMClientPool
-from flexllm.clients.base import ChatCompletionResult
+from flexllm.clients.base import ChatCompletionResult, LLMRequestError
 from flexllm.clients.completion import think_tagged_text
 from flexllm.pricing.cost_tracker import CostTrackerConfig
 from tests.mock_server import MockLLMServer, MockLLMServerGroup, MockServerConfig
@@ -156,6 +156,65 @@ class TestSingleEndpoint:
 
 
 class TestPool:
+    @staticmethod
+    def _recording_pool(calls, failures=(), **kwargs):
+        pool = LLMClientPool(
+            endpoints=[{"base_url": f"http://ep{i}.test/v1", "model": "m"} for i in range(2)],
+            **kwargs,
+        )
+        for i, client in enumerate(pool._clients):
+
+            async def chat(messages, endpoint=i, **kwargs):
+                key = (endpoint, messages[0]["content"])
+                calls.append(key)
+                if failures:
+                    await asyncio.sleep(0)  # 交叉失败时模拟并发在途，纯成功时立即返回
+                if key in failures:
+                    raise LLMRequestError(f"ep{endpoint} busy", status_code=503)
+                return ChatCompletionResult(content=key[1])
+
+            client.chat_completions = chat
+        return pool
+
+    async def test_crossed_failures_retry_on_other_endpoint(self):
+        calls = []
+        failures = {(0, "q0"), (1, "q1")}
+        async with self._recording_pool(calls, failures, concurrency_limit=1) as pool:
+            items = await asyncio.wait_for(
+                _collect(pool.chat_batch_iter(_msgs(4), show_progress=False)), timeout=2
+            )
+        _assert_each_index_once(items, 4)
+        assert _by_index(items) == ["q0", "q1", "q2", "q3"]
+        assert sorted(ep for ep, q in calls if q == "q0") == [0, 1]
+        assert sorted(ep for ep, q in calls if q == "q1") == [0, 1]
+
+    async def test_small_batches_interleave_and_rotate(self):
+        calls = []
+        async with self._recording_pool(calls, concurrency_limit=10) as pool:
+            for _ in range(10):
+                await pool.chat_batch(_msgs(4), show_progress=False)
+                assert sorted(ep for ep, _ in calls[-4:]) == [0, 0, 1, 1]
+            for _ in range(4):
+                await pool.chat_batch(_msgs(1), show_progress=False)
+            assert [ep for ep, _ in calls[-4:]] == [0, 1, 0, 1]
+
+    async def test_distributed_attempt_limit_preserves_error(self):
+        calls = []
+        async with self._recording_pool(calls, {(0, "q0")}, max_fallback_attempts=1) as pool:
+            batch = await pool.chat_batch(_msgs(1), show_progress=False)
+        assert calls == [(0, "q0")]
+        assert batch.errors[0].status_code == 503
+
+    async def test_distributed_summary_without_progress(self):
+        calls = []
+        async with self._recording_pool(calls, {(0, "q0")}, fallback=False) as pool:
+            with pytest.warns(LegacyResponseWarning):
+                results, summary = await pool.chat_completions_batch(
+                    _msgs(2), show_progress=False, return_summary=True
+                )
+        assert results == [None, "q1"]
+        assert (summary["success"], summary["failed"]) == (1, 1)
+
     @staticmethod
     def _configs(base_port, **overrides):
         return [
