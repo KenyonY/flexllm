@@ -8,6 +8,7 @@ from flexllm import (
     estimate_cost,
     messages_hash,
 )
+from flexllm.pricing import _BUNDLED_PRICING_FILE, _load_pricing_from_file
 
 
 class TestCountTokens:
@@ -175,8 +176,7 @@ class TestModelPricing:
             assert isinstance(pricing["input"], (int, float))
             assert isinstance(pricing["output"], (int, float))
 
-    def test_common_models_present(self):
-        """Test that common models are in pricing."""
-        common_models = ["gpt-4o", "gpt-4", "gpt-3.5-turbo"]
-        for model in common_models:
-            assert model in MODEL_PRICING or any(model in key for key in MODEL_PRICING.keys())
+    def test_common_models_in_bundled_pricing(self):
+        """Check the shipped data independently of daily updates to the user's pricing file."""
+        bundled = _load_pricing_from_file(_BUNDLED_PRICING_FILE)
+        assert {"gpt-4o", "gpt-4", "gpt-3.5-turbo"} <= bundled.keys()
