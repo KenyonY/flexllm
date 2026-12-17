@@ -532,7 +532,13 @@ class ConcurrentRequester:
             return response, data
 
     async def make_requests(
-        self, session: ClientSession, method: str, url: str, response_type: str = "json", **kwargs
+        self,
+        session: ClientSession,
+        method: str,
+        url: str,
+        response_type: str = "json",
+        _max_attempts: int | None = None,
+        **kwargs,
     ):
         if self._proxy and not self._proxy_is_socks:
             # setdefault：per-request 显式传入的 proxy 优先于客户端级配置。
@@ -540,7 +546,9 @@ class ConcurrentRequester:
             # 对着 SOCKS 端口发 HTTP CONNECT。
             kwargs.setdefault("proxy", self._proxy)
         return await async_retry(
-            self.retry_times, self.retry_delay, exceptions=RETRYABLE_EXCEPTIONS
+            self.retry_times if _max_attempts is None else _max_attempts,
+            self.retry_delay,
+            exceptions=RETRYABLE_EXCEPTIONS,
         )(self._make_requests)(session, method, url, response_type=response_type, **kwargs)
 
     async def _send_single_request(

@@ -323,7 +323,7 @@ pool = LLMClientPool(
 
 - **批量调用**（`distribute=True`）按各 endpoint 的并发上限交错分配首轮请求。新建池时随机选择起点，之后每批轮换首个 endpoint。这样能减少多个独立客户端的首批流量倾斜，不保证少数几个批次恰好均分。首轮之后，空闲的 worker 从共享队列领取新请求，处理快的 endpoint 能领取更多任务。
 
-  启用 `fallback=True` 后，失败项按配置顺序转交给下一个 endpoint，到末尾后从头继续。每条最多尝试 `max_fallback_attempts` 个 endpoint（含首次，默认全部），每个 endpoint 最多轮到一次。同一 endpoint 内的 HTTP 重试由 `retry_times` 控制。尝试耗尽后返回最后一次错误。
+  启用 `fallback=True` 后，失败项按配置顺序转交给下一个 endpoint，到末尾后从头继续。每条最多尝试 `max_fallback_attempts` 个 endpoint（含首次，默认全部），每个 endpoint 最多轮到一次。节点内重试与切换节点共享每条请求的重试次数。尝试耗尽后返回最后一次错误。
 
 - **流式调用**（`chat_stream`）：容量感知选路，但不采集延迟样本——流的总耗时受调用方消费 chunk 的速度影响，不能代表 endpoint 的服务能力。故障转移只发生在首个 chunk 之前，流已开始输出后失败直接抛异常（已送出的内容收不回来）。
 
@@ -510,21 +510,24 @@ batch:
 
 ### Fallback 重试机制
 
-当启用 `fallback=True` 时，重试次数会在多个 endpoint 间分配，避免单个 endpoint 超时导致的长时间等待：
+使用 `endpoints=[...]` 且开启 `fallback=True` 时，显式设置 `retry_times=N` 表示每条请求在首次调用后最多再试 N 次。切换节点和在同一节点重试都计入上限。批量调用中每条样本独立计数，流式调用仅在首个事件之前重试。
+
+- 省略 `retry_times` 时，默认每个候选节点尝试一次。显式传 `0` 时只请求一次。
+- `max_fallback_attempts` 限制访问的不同节点数，含首个节点，默认允许全部节点。
+- 尝试次数按访问顺序均分，余数分给最后几个节点。节点内只重试可恢复的错误，如 429、5xx 和超时。
 
 ```python
-pool = LLMClientPool(
-    endpoints=[...],  # 假设 3 个 endpoint
-    fallback=True,
-    retry_times=6,    # 总重试次数
-)
-# 每个 endpoint 实际重试 6 // 3 = 2 次
-# 单个请求最多尝试 3 个 endpoint × 2 次 = 6 次
+# 假设有 6 个节点，持续返回 503
+pool = LLMClientPool(endpoints=endpoints, fallback=True, retry_times=2)
+# 最多请求 3 次，每次访问不同节点
 
-# 不指定 retry_times 时，fallback 模式默认为 0（快速切换）
-pool = LLMClientPool(endpoints=[...], fallback=True)
-# 每个 endpoint 尝试 1 次即切换到下一个
+pool = LLMClientPool(
+    endpoints=endpoints, fallback=True, retry_times=4, max_fallback_attempts=2
+)
+# 最多请求 5 次，先在第一个节点尝试 2 次，再在第二个节点尝试 3 次
 ```
+
+用 `base_url` 创建单节点客户端或关闭 `fallback` 时，非流式请求沿用原有规则，`retry_times` 含首次尝试，默认 3 次，最少 1 次。
 
 ### 分布式批量请求
 

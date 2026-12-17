@@ -95,7 +95,7 @@ async def test_pool_or_raise_preserves_gateway_error_after_routing(fallback):
                 for key in ("first", "second")
             ],
             fallback=fallback,
-            retry_times=0,
+            retry_times=1,
         ) as client:
             with pytest.raises(LLMRequestError) as raised:
                 await client.chat_completions_or_raise(

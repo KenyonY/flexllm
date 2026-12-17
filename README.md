@@ -538,7 +538,7 @@ LLMClient(
     cache: ResponseCacheConfig,    # Cache config
     concurrency_limit: int = 10,   # Max concurrent requests
     max_qps: float = None,         # Max requests per second
-    retry_times: int = 3,          # Retry count on failure
+    retry_times: int | None = None,  # Single endpoint defaults to 3 attempts including the first
     timeout: int = 120,            # Request timeout (seconds)
     proxy: str = None,             # Forward proxy: http(s):// or socks4/socks5/socks5h://
                                    # (SOCKS requires: pip install "flexllm[socks]")

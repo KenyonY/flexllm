@@ -782,6 +782,7 @@ class LLMClientBase(CompletionMixin, ABC):
         include_prefix: bool = True,
         extra_headers: dict[str, str] | None = None,
         raise_on_error: bool = False,
+        _max_attempts: int | None = None,
         **kwargs,
     ) -> Union[str, ChatCompletionResult, "RequestResult"]:
         """
@@ -848,7 +849,11 @@ class LLMClientBase(CompletionMixin, ABC):
                 return cached_content
 
         body = self._build_request_body(messages, effective_model, stream=False, **kwargs)
-        request_params = {"json": body, "headers": self._merge_headers(extra_headers)}
+        request_params = {
+            "json": body,
+            "headers": self._merge_headers(extra_headers),
+            "_max_attempts": _max_attempts,
+        }
         effective_url = url or self._get_url(effective_model, stream=False)
 
         results, _ = await self._client.process_requests(
@@ -946,6 +951,7 @@ class LLMClientBase(CompletionMixin, ABC):
         params_list: list[dict | None] | None = None,
         save_raw: bool = False,
         report: "_BatchReport | None" = None,
+        _max_attempts: int | None = None,
         **kwargs,
     ):
         """
@@ -1135,6 +1141,7 @@ class LLMClientBase(CompletionMixin, ABC):
                                 messages_list[i], effective_model, **merged_kwargs(i)
                             ),
                             "headers": headers,
+                            "_max_attempts": _max_attempts,
                         }
 
                 # aclosing：调用方提前 break 时，立即取消窗口内的在途请求。

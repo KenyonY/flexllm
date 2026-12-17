@@ -436,7 +436,7 @@ class FlexLLMConfig:
             "concurrency": 10,
             "max_qps": None,
             "timeout": 120,
-            "retry_times": 3,
+            "retry_times": None,  # 由客户端按单节点或多节点 fallback 选择默认值
             "retry_delay": 1.0,
             # 处理
             "preprocess_msg": False,

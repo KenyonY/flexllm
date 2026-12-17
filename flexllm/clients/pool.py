@@ -44,7 +44,7 @@ from ..async_api.progress import ProgressBarConfig, ProgressTracker
 from ..cache import ResponseCacheConfig
 from ..pricing import get_model_pricing
 from ..pricing.cost_tracker import CostReport
-from ..utils.core import retry_callback
+from ..utils.core import compute_retry_delay, retry_callback
 from .base import (
     ChatCompletionResult,
     LLMClientBase,
@@ -177,8 +177,9 @@ class LLMClientPool(CompletionMixin):
             total_max_qps: 跨所有 endpoint 的全局 QPS 硬上限，语义同上。
                 QPS 令牌按 wire 请求计：fallback 换 endpoint 重试会再取一次令牌。
             timeout: 请求超时时间
-            retry_times: 重试次数。fallback=True 时表示总重试次数（会在多个 endpoint 间分配），默认为 0；
-                fallback=False 时为单 client 重试次数，默认为 3
+            retry_times: 多 endpoint 且 fallback=True 时为跨节点总重试次数（不含首次），
+                省略时每个候选节点尝试一次。单节点或关闭 fallback 时为非流式请求的
+                最大尝试次数（含首次，默认 3，至少 1）。
             cache_image: 是否缓存图片
             cache_dir: 图片缓存目录
             proxy: 正向代理 URL（http://gateway:8080 或 socks5://gateway:1080，
@@ -490,7 +491,6 @@ class LLMClientPool(CompletionMixin):
         self._clients = None
         self._endpoints = None
         self._client_map = None
-        self._max_fallback_attempts = 1
 
         # 自动推断 provider
         if provider == "auto":
@@ -552,14 +552,20 @@ class LLMClientPool(CompletionMixin):
         # 只随机一次，避免新建池的首批请求总从同一个 endpoint 开始。
         self._next_batch_start = randbelow(num_endpoints)
 
-        # 确定有效的 client retry_times
-        # fallback 模式下，用户指定的 retry_times 是"总重试次数"，会在多个 endpoint 间分配
-        if fallback:
-            user_retry_times = retry_times if retry_times is not None else 0
-            effective_retry_times = user_retry_times // num_endpoints
+        # 按访问顺序分配每个节点的 HTTP 尝试次数，和具体选中了哪个节点无关。
+        # 不在共享 client 上修改次数：同一时刻不同样本可能处于不同轮次。
+        endpoint_limit = min(max_fallback_attempts or num_endpoints, num_endpoints)
+        if not fallback or retry_times is None:
+            # None 让底层沿用节点自身的重试设置。
+            self._attempts_per_endpoint = (None,) * (endpoint_limit if fallback else 1)
         else:
-            # 非 fallback 模式
-            effective_retry_times = retry_times if retry_times is not None else 3
+            total = 1 + max(0, retry_times)
+            count = min(total, endpoint_limit)
+            per_endpoint, extra = divmod(total, count)
+            # 余数放在最后几轮，优先切换到下一个节点。
+            self._attempts_per_endpoint = tuple(
+                per_endpoint + 1 if i >= count - extra else per_endpoint for i in range(count)
+            )
 
         for ep in endpoints:
             if isinstance(ep, dict):
@@ -589,7 +595,7 @@ class LLMClientPool(CompletionMixin):
                 "concurrency_limit": ep_concurrency,
                 "max_qps": ep_max_qps,
                 "timeout": timeout,
-                "retry_times": effective_retry_times,
+                "retry_times": 1 if fallback else (3 if retry_times is None else retry_times),
                 "cache_image": cache_image,
                 "cache_dir": cache_dir,
                 "proxy": ep_proxy,
@@ -633,8 +639,6 @@ class LLMClientPool(CompletionMixin):
 
         for client in self._clients:
             self._inject_pool_limits(client)
-
-        self._max_fallback_attempts = max_fallback_attempts or len(self._clients)
 
     def _inject_pool_limits(self, client: LLMClientBase) -> None:
         """把 pool 级共享限制器注入底层客户端的 ConcurrentRequester
@@ -730,7 +734,7 @@ class LLMClientPool(CompletionMixin):
         last_error_result = None  # 请求失败时的 RequestResult（区别于本地异常）
         tried_providers: list[ProviderConfig] = []
 
-        for _ in range(self._max_fallback_attempts):
+        for attempts in self._attempts_per_endpoint:
             client, provider = self._acquire_client(tried_providers)
             if provider is None:
                 break  # 健康的 endpoint 都已尝试过
@@ -742,6 +746,7 @@ class LLMClientPool(CompletionMixin):
                     result = await client.chat_completions(
                         messages=messages,
                         model=model or provider.model,
+                        _max_attempts=attempts,
                         return_raw=return_raw,
                         # 内部强制取 ChatCompletionResult：缓存命中标记与 queue_time
                         # 都只挂在它身上，用户要纯字符串时在下面解包回去。
@@ -1003,7 +1008,7 @@ class LLMClientPool(CompletionMixin):
         writer = None
 
         try:
-            for attempt in range(self._max_fallback_attempts):
+            for attempt, http_attempts in enumerate(self._attempts_per_endpoint):
                 if not pending:
                     break
                 client, provider = self._acquire_client(tried_providers)
@@ -1017,6 +1022,7 @@ class LLMClientPool(CompletionMixin):
                         client._iter_batch(
                             [messages_list[i] for i in pending],
                             model=model or provider.model,
+                            _max_attempts=http_attempts,
                             return_raw=return_raw,
                             return_usage=return_usage,
                             show_progress=show_progress,
@@ -1300,7 +1306,6 @@ class LLMClientPool(CompletionMixin):
             )
 
             num_endpoints = len(self._clients)
-            max_attempts = min(self._max_fallback_attempts, num_endpoints) if self._fallback else 1
             inboxes = [asyncio.Queue() for _ in self._clients]
             result_queue = asyncio.Queue()
 
@@ -1328,6 +1333,7 @@ class LLMClientPool(CompletionMixin):
                             result = await client.chat_completions(
                                 messages=messages_list[idx],
                                 model=worker_model,
+                                _max_attempts=self._attempts_per_endpoint[attempt - 1],
                                 return_raw=return_raw,
                                 return_usage=return_usage or not return_raw,
                                 raise_on_error=True,
@@ -1335,7 +1341,7 @@ class LLMClientPool(CompletionMixin):
                             )
                     except Exception as e:
                         self._router.mark_failed(provider)
-                        if attempt < max_attempts:
+                        if attempt < len(self._attempts_per_endpoint):
                             # 按下标走一圈，不会重复尝试，也能区分同 URL 的不同密钥。
                             next_idx = (client_idx + 1) % num_endpoints
                             inboxes[next_idx].put_nowait((idx, attempt + 1))
@@ -1556,7 +1562,7 @@ class LLMClientPool(CompletionMixin):
         last_error = None
         tried_providers: list[ProviderConfig] = []
 
-        for _ in range(self._max_fallback_attempts):
+        for attempts in self._attempts_per_endpoint:
             client, provider = self._acquire_client(tried_providers)
             if provider is None:
                 break  # 健康的 endpoint 都已尝试过
@@ -1567,16 +1573,25 @@ class LLMClientPool(CompletionMixin):
             yielded = False
 
             try:
-                async for chunk in client._stream(
-                    messages=messages,
-                    model=model or provider.model,
-                    return_usage=return_usage,
-                    preprocess_msg=preprocess_msg,
-                    timeout=timeout,
-                    **kwargs,
-                ):
-                    yielded = True
-                    yield chunk
+                # 流式直连 HTTP，绕过了 ConcurrentRequester 的节点内重试。
+                limit = attempts or 1
+                for i in range(limit):
+                    try:
+                        async for chunk in client._stream(
+                            messages=messages,
+                            model=model or provider.model,
+                            return_usage=return_usage,
+                            preprocess_msg=preprocess_msg,
+                            timeout=timeout,
+                            **kwargs,
+                        ):
+                            yielded = True
+                            yield chunk
+                        break
+                    except LLMRequestError as error:
+                        if yielded or not error.retryable or i + 1 == limit:
+                            raise
+                        await asyncio.sleep(compute_retry_delay(i, client._client.retry_delay))
                 self._router.mark_success(provider)
                 return
 
@@ -1725,6 +1740,7 @@ class LLMClientPool(CompletionMixin):
                     result = await client.chat_completions(
                         messages=msg,
                         model=worker_model,
+                        _max_attempts=self._attempts_per_endpoint[len(tried)],
                         return_raw=return_raw,
                         return_usage=return_usage or not return_raw,
                         **kwargs,
@@ -1771,7 +1787,7 @@ class LLMClientPool(CompletionMixin):
                     self._router.mark_failed(provider)
                     tried = tried | {my_endpoint}
 
-                    if self._fallback and len(tried) < num_endpoints:
+                    if len(tried) < min(num_endpoints, len(self._attempts_per_endpoint)):
                         await task_queue.put((idx, msg, tried))
                         async with lock:
                             active_tasks -= 1

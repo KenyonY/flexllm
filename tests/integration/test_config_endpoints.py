@@ -88,10 +88,11 @@ async def test_yaml_pool_distributes_requests_and_streams(replicas):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("stream", [False, True])
-async def test_yaml_pool_fails_over(replicas, stream):
+async def test_yaml_pool_fails_over(replicas, stream, monkeypatch):
     path, received, fail = replicas
     fail.add("replica-a")
-    async with LLMClient.from_config(str(path), model="replicas", retry_times=0) as client:
+    monkeypatch.setattr("flexllm.clients.router.choice", lambda candidates: candidates[0])
+    async with LLMClient.from_config(str(path), model="replicas", retry_times=1) as client:
         if stream:
             result = "".join([chunk async for chunk in client.chat_completions_stream("hi")])
         else:

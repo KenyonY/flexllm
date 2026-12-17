@@ -131,7 +131,8 @@ batch:
   concurrency: 10           # 并发请求数
   max_qps: 100              # 每秒最大请求数（null 表示不限制）
   timeout: 120              # 请求超时时间（秒）
-  retry_times: 3            # 失败重试次数
+  # retry_times: 3          # 多节点 fallback 时为首次之后的总重试次数，省略则默认每节点一次
+                            # 单节点或关闭 fallback 时含首次，默认尝试 3 次
   retry_delay: 1.0          # 重试延迟（秒）
 
   # --- 缓存配置 ---
