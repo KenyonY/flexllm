@@ -1,6 +1,7 @@
 import asyncio
 import contextvars
 import itertools
+import logging
 import math
 import time
 from asyncio import Queue
@@ -20,11 +21,14 @@ from aiohttp import (
     ClientTimeout,
     DummyCookieJar,
     TCPConnector,
+    TraceConfig,
 )
 
 from ..utils.core import async_retry
 from .interface import RequestResult
 from .progress import ProgressBarConfig, ProgressTracker
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass
@@ -359,6 +363,7 @@ class ConcurrentRequester:
         # Session 复用：避免每次请求都创建新的 session
         self._connector: TCPConnector | None = None
         self._session: ClientSession | None = None
+        self._on_request_sent: Callable[[], None] | None = None
 
     def _get_semaphore(self) -> asyncio.Semaphore:
         """获取或创建 Semaphore（确保绑定到当前 event loop）"""
@@ -378,6 +383,20 @@ class ConcurrentRequester:
             self._connector = ProxyConnector.from_url(self._proxy, **connector_kwargs)
         else:
             self._connector = TCPConnector(**connector_kwargs)
+        # 流式和非流式共用此会话。发送请求头时已完成排队和建连，重试也会逐次触发。
+        trace_configs = []
+        if (callback := self._on_request_sent) is not None:
+
+            async def notify_sent(session, context, params):
+                try:
+                    callback()
+                except Exception:
+                    logger.exception("on_request_sent 回调执行失败")
+
+            trace = TraceConfig()
+            trace.on_request_headers_sent.append(notify_sent)
+            trace_configs.append(trace)
+
         # SOCKS 时关 trust_env：隧道由 connector 全权负责，环境代理不应再介入
         # （HTTP 路径靠 make_requests 的 per-request proxy= 保证显式配置优先）
         self._session = ClientSession(
@@ -385,6 +404,7 @@ class ConcurrentRequester:
             connector=self._connector,
             trust_env=not self._proxy_is_socks,
             cookie_jar=None if self._use_cookies else DummyCookieJar(),
+            trace_configs=trace_configs,
         )
         return self._session
 

@@ -508,6 +508,29 @@ batch:
 - 成本优化：付费 API（低并发）+ 免费 API（高并发）
 - 性能适配：快速服务处理更多请求，慢速服务不被压垮
 
+### 按路由统计发送 QPS
+
+给 `LLMClient` 传入同步回调 `on_request_sent(endpoint_index)`，即可在单条、批量和流式调用中按路由计数。
+下标对应 `endpoints` 的配置顺序，从 0 开始。即使多个路由共用一个 URL，也能区分。单节点下标固定为 0。
+
+```python
+from flexllm import LLMClient
+
+sent = [0] * len(endpoints)
+
+def record(index: int) -> None:
+    sent[index] += 1
+
+client = LLMClient(endpoints=endpoints, on_request_sent=record)
+```
+
+面板每次刷新时复制一份 `sent`，用各路由两次快照的计数差除以实际间隔秒数（用 `time.monotonic()` 计时）。
+回调在请求所在的事件循环中执行，宜只做计数。回调抛出的普通异常会记录到日志，请求继续执行。
+
+计数点是客户端开始发送 HTTP 请求头，无法确认服务端已收到请求。排队、建连失败和缓存命中不计数。
+同路重试、切换路由和 HTTP 重定向每次发送都计数。例如路由 A 返回 503，切换到 B 成功，
+即使批量接口只产出一条结果，A 和 B 也各计一次。
+
 ### Fallback 重试机制
 
 使用 `endpoints=[...]` 且开启 `fallback=True` 时，显式设置 `retry_times=N` 表示每条请求在首次调用后最多再试 N 次。切换节点和在同一节点重试都计入上限。批量调用中每条样本独立计数，流式调用仅在首个事件之前重试。

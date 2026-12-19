@@ -31,8 +31,10 @@ import asyncio
 import logging
 import time
 from collections import deque
+from collections.abc import Callable
 from contextlib import aclosing
 from dataclasses import dataclass
+from functools import partial
 from secrets import randbelow
 from typing import TYPE_CHECKING, Any, Literal, Union
 
@@ -144,6 +146,7 @@ class LLMClientPool(CompletionMixin):
         cache: ResponseCacheConfig | None = None,
         # 追加在末尾：新增参数不得挤动既有位置参数的顺序
         latency_decay_calls: float = 10.0,
+        on_request_sent: Callable[[int], None] | None = None,
         **kwargs,
     ):
         """
@@ -192,6 +195,8 @@ class LLMClientPool(CompletionMixin):
             location: GCP 区域（仅 Vertex AI）
             credentials: Google Cloud 凭证（仅 Vertex AI）
             cache: 响应缓存配置
+            on_request_sent: 每次发送 HTTP 请求头时同步调用，传入 endpoints 中从 0 开始的
+                下标（单节点为 0）。重试逐次触发，缓存命中不触发。回调应快速返回。
             **kwargs: 其他传递给底层客户端的参数
         """
         # from_config() 使用的配置属性
@@ -285,6 +290,11 @@ class LLMClientPool(CompletionMixin):
                 cache=cache,
                 **kwargs,
             )
+
+        # 每个 endpoint 独享 HTTP 会话。同一 URL 的不同密钥也按配置下标区分。
+        if on_request_sent is not None:
+            for index, client in enumerate(self._clients or [self._single_client]):
+                client._client._on_request_sent = partial(on_request_sent, index)
 
     @classmethod
     def from_config(

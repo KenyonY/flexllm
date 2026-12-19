@@ -20,6 +20,7 @@ client = LLMClient(
     cache: ResponseCacheConfig = None,   # 缓存配置
     concurrency_limit: int = 10,         # 最大并发数
     max_qps: float = None,               # QPS 限制
+    on_request_sent: Callable[[int], None] | None = None,  # 发送时回调，参数为路由下标
     retry_times: int | None = None,      # 单节点非流式默认尝试 3 次（含首次）
     retry_delay: float = 1.0,            # 退避基数（秒），指数退避+抖动
     timeout: int = 120,                  # 请求超时（秒）；非流式=单请求总时长，流式=相邻 chunk 最长间隔
@@ -384,6 +385,7 @@ pool = LLMClientPool(
     endpoints: List[dict] = None,        # Endpoint 配置列表
     clients: List[LLMClient] = None,     # 或直接传入客户端
     fallback: bool = True,               # 故障转移
+    on_request_sent: Callable[[int], None] | None = None,  # 发送时回调，参数为路由下标
     retry_times: int | None = None,      # 开启故障转移时的总重试次数（不含首次）
     max_fallback_attempts: int | None = None,  # 最多访问的节点数（含首次）
     failure_threshold: int = 3,          # 失败阈值
@@ -392,6 +394,10 @@ pool = LLMClientPool(
 ```
 
 开启故障转移时，省略 `retry_times` 默认逐个尝试所有候选节点，传 `0` 则只请求一次。详见 [Fallback 重试机制](advanced.md#fallback-重试机制)。
+
+`LLMClient`、`LLMClientPool` 和 `LLMClient.from_config()` 均可传入同步回调
+`on_request_sent(endpoint_index)`。下标按配置顺序从 0 开始，单节点固定为 0。
+同路重试和切换节点都会再次触发。详见[按路由统计发送 QPS](advanced.md#按路由统计发送-qps)。
 
 **方法：** 与 LLMClient 完全一致。
 
